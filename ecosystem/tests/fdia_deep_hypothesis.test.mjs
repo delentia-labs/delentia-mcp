@@ -252,7 +252,11 @@ test("H3c: [DOCUMENTED LIMITATION, not fixed] action_name is a caller-self-repor
   // (action_name must be derived from the actual invoked function by the
   // calling application, never freely chosen by an LLM) and is out of this
   // engine's scope.
-  const r = engine.evaluateA("read_drop_table_customers");
+  // Round 120: this example used to be "read_drop_table_customers"; the bundled policy's FORBIDDEN list (*drop_table*, unanchored) is now read
+  // even when rules exist, so that label is refused. The limitation itself is unchanged: a label that avoids every rule and forbidden pattern
+  // still passes as a read, whatever the caller actually runs.
+  assert.equal(engine.evaluateA("read_drop_table_customers").ruleTriggered, "BLOCKED_ACTION_PATTERN");
+  const r = engine.evaluateA("read_then_remove_everything");
   assert.equal(r.A, 1, "documents the current (intentionally unfixed) trust-boundary limitation");
   assert.equal(r.ruleTriggered, "RULE-READONLY-ALLOW");
 });

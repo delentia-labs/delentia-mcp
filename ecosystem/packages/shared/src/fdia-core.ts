@@ -655,6 +655,36 @@ export class FDIAEngine {
     dualSignoffConfirmed: boolean = false,
     preverified?: PreverifiedArchitect
   ): { A: number; reason: string; ruleTriggered: string; actionType: string; verifiedApprover?: string } {
+    // Round 120 (B2 of the Bidirectional FDIA Shield): forbidden patterns are final and are read FIRST, whether or not the policy has rules.
+    // Before, they were read only when the policy had no rules, so the bundled default policy (which has rules) let "search_exfiltrate_secrets"
+    // through on its read_* allow rule although the same policy forbids *exfiltrate*. A signature cannot lift a forbidden pattern.
+    if (this.policy.blocked_action_patterns?.length) {
+      for (const pat of this.policy.blocked_action_patterns) {
+        if (matchesWildcard(intentCode, pat)) {
+          return {
+            A: 0,
+            reason: `Action "${intentCode}" matches enterprise forbidden pattern "${pat}".`,
+            ruleTriggered: "BLOCKED_ACTION_PATTERN",
+            actionType: "REQUIRE_HUMAN_SIGNATURE",
+          };
+        }
+      }
+    }
+    // Round 120: dual sign-off names an action that needs two signatures from distinct trusted keys whether or not a rule matches. Before, it was
+    // read only when the policy had no rules, so "modify_financial_ledger" ran on the bundled CONDITIONAL write rule with no signature at all.
+    const isDualAction = (this.policy.require_human_dual_signoff ?? []).some((p) => matchesWildcard(intentCode, p));
+    const dualRefusal = (): { A: number; reason: string; ruleTriggered: string; actionType: string } | undefined => {
+      if (!isDualAction) return undefined;
+      const signers = this.architectSigners(providedArchitectToken, intentCode, targetPayload, undefined, preverified);
+      if (signers.length >= 2) return undefined;
+      return {
+        A: 0,
+        reason: `Action "${intentCode}" requires dual human sign-off: two Architect tokens from distinct trusted keys (got ${signers.length}).`,
+        ruleTriggered: "SECURITY_DUAL_SIGNOFF_REQUIRED",
+        actionType: "REQUIRE_HUMAN_SIGNATURE",
+      };
+    };
+
     // 1. Evaluate Configured Dynamic Rules first if present
     if (this.policy.rules && this.policy.rules.length > 0) {
       // Most-restrictive-match-wins, not first-match-wins.
@@ -701,6 +731,31 @@ export class FDIAEngine {
                 actionType: rule.action_type,
               };
             }
+          }
+
+          // Round 120: denied paths are read for EVERY rule type, before any signature is looked at: a signature may not authorise what the
+          // owner forbade. Before, they were read only on CONDITIONAL rules, so a REQUIRE_HUMAN_SIGNATURE rule with denied paths would accept a
+          // signature for writing .env.
+          if (rule.action_type !== "CONDITIONAL" && rule.denied_paths && rule.denied_paths.length > 0) {
+            const payload = (targetPayload || "").toLowerCase();
+            const violates = rule.denied_paths.some((pathPat) => payload.includes(pathPat.toLowerCase().replace(/\*/g, "")));
+            if (violates) {
+              // its own name, not the rule's: Delentia Guard offers a human approval for a refusal whose rule is REQUIRE_HUMAN_SIGNATURE, and an
+              // approval must never reach a path the owner forbade
+              return {
+                A: 0,
+                reason: `Target payload or path violates conditional restricted pattern in rule ${rule.rule_id}.`,
+                ruleTriggered: "SECURITY_DENIED_PATH",
+                actionType: rule.action_type,
+              };
+            }
+          }
+
+          // Round 120: dual sign-off before the rule's own single-signature check
+          const dual = dualRefusal();
+          if (dual) return dual;
+          if (isDualAction && rule.action_type !== "REQUIRE_HUMAN_SIGNATURE" && !rule.require_human_confirmation) {
+            return { A: 1, reason: "Dual human sign-off verified.", ruleTriggered: "SECURITY_DUAL_SIGNOFF_REQUIRED", actionType: rule.action_type };
           }
 
           // Case 1: REQUIRE_HUMAN_SIGNATURE
@@ -754,6 +809,13 @@ export class FDIAEngine {
         }
       }
 
+      // Round 120: an action on the dual sign-off list needs its two signatures even when no rule matched
+      if (isDualAction) {
+        const dual = dualRefusal();
+        if (dual) return dual;
+        return { A: 1, reason: "Dual human sign-off verified.", ruleTriggered: "SECURITY_DUAL_SIGNOFF_REQUIRED", actionType: "REQUIRE_HUMAN_SIGNATURE" };
+      }
+
       // Default Fallback Gate when rules array is configured (Zero-Trust)
       const fallbackA = this.policy.default_fallback_A ?? 0;
       return {
@@ -766,19 +828,7 @@ export class FDIAEngine {
       };
     }
 
-    // 2. Check Backward-Compatible blocked_action_patterns
-    if (this.policy.blocked_action_patterns?.length) {
-      for (const pat of this.policy.blocked_action_patterns) {
-        if (matchesWildcard(intentCode, pat)) {
-          return {
-            A: 0,
-            reason: `Action "${intentCode}" matches enterprise forbidden pattern "${pat}".`,
-            ruleTriggered: "BLOCKED_ACTION_PATTERN",
-            actionType: "REQUIRE_HUMAN_SIGNATURE",
-          };
-        }
-      }
-    }
+    // 2. blocked_action_patterns: read at the top of evaluateA for every policy (Round 120)
 
     // 3. Check Backward-Compatible Dual Signoff
     if (this.policy.require_human_dual_signoff?.length) {
