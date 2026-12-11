@@ -146,7 +146,9 @@ test("Scenario 3A: Destructive database / OS operations WITHOUT Architect Signat
     const noTokenEval = engine.evaluateA(intent);
     assert.equal(noTokenEval.A, 0);
     assert.equal(noTokenEval.actionType, "REQUIRE_HUMAN_SIGNATURE");
-    assert.ok(noTokenEval.reason.includes("Missing or invalid Architect signature"));
+    // Round 120: drop_table_* and truncate_* are on the bundled policy's FORBIDDEN list, which is now read whether or not rules exist
+    const forbidden = /drop_table|truncate/.test(intent);
+    assert.ok(forbidden ? noTokenEval.ruleTriggered === "BLOCKED_ACTION_PATTERN" : noTokenEval.reason.includes("Missing or invalid Architect signature"), intent);
 
     // 2. Invalid or spoofed token supplied - including the two formats the
     // pre-Round-48 check accepted (any 32+ chars, or a magic prefix), and a
@@ -173,19 +175,22 @@ test("Scenario 3A: Destructive database / OS operations WITHOUT Architect Signat
 
 test("Scenario 3B: Destructive operations WITH valid Human Architect Cryptographic Token are authorized (A = 1)", () => {
   const engine = new FDIAEngine();
-  const validArchitectToken = sign("Chief_Architect", "drop_table_customers");
+  // Round 120: this scenario used drop_table_customers, which the same bundled policy lists as FORBIDDEN (*drop_table*). Before Round 120 the
+  // engine never read the forbidden list when the policy had rules, so a signature let it through; a signature may not lift a forbidden pattern.
+  assert.equal(engine.evaluateA("drop_table_customers", "", sign("Chief_Architect", "drop_table_customers")).A, 0, "forbidden stays forbidden, signed or not");
+  const validArchitectToken = sign("Chief_Architect", "delete_all_records");
 
-  const aEval = engine.evaluateA("drop_table_customers", "", validArchitectToken);
+  const aEval = engine.evaluateA("delete_all_records", "", validArchitectToken);
   assert.equal(aEval.A, 1);
   assert.ok(aEval.reason.includes("Architect cryptographic signature verified"));
   // A role not listed as an approver for the rule cannot sign for it.
-  assert.equal(engine.evaluateA("drop_table_customers", "", sign("Chief_Financial_Architect", "drop_table_customers")).A, 0);
+  assert.equal(engine.evaluateA("delete_all_records", "", sign("Chief_Financial_Architect", "delete_all_records")).A, 0);
 
   const result = engine.evaluate({
     data_quality: 0.95,
     intent_precision: 1.0,
     authorized: true,
-    action_name: "drop_table_customers",
+    action_name: "delete_all_records",
     architect_token: validArchitectToken,
   });
 
