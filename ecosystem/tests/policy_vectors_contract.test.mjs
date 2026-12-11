@@ -34,9 +34,7 @@ const verdict = (c) => {
 
 test("the vectors are the same bytes as in Delentia-OS", () => {
   // a Windows checkout may turn LF into CRLF (this repository has no -text rule for contracts/): hash the LF form, which is what is committed
-  assert.equal(createHash("sha256").update(raw.toString("utf8").replace(/
-/g, "
-")).digest("hex"), PINNED);
+  assert.equal(createHash("sha256").update(raw.toString("utf8").replace(/\r\n/g, "\n")).digest("hex"), PINNED);
 });
 
 test("the TypeScript engine gives the intended verdict on every one of the 460 cases", () => {
