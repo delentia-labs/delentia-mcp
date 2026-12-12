@@ -260,7 +260,21 @@ export interface FDIAPolicyValidationResult {
  * Validates raw JSON policy object against FDIAPolicySchema using Zod
  * Detects syntax errors, missing fields, invalid risk action types, or threshold bounds
  */
+/**
+ * Shield B2b (Round 120): schema validation fills in `rules: []` and `default_fallback_A: 0`, so after loading the engine could not tell the
+ * documented BLACKLIST schema (the owner wrote neither key: "allow what is not forbidden") from a rule-based policy with an empty rule list
+ * (zero trust). The difference is recorded once, from what the owner actually wrote, as the passthrough key `legacy_blacklist`, which
+ * survives storage and re-validation. A marker already present is kept.
+ */
+export function writesLegacyBlacklist(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object") return false;
+  const r = raw as Record<string, unknown>;
+  if (r.legacy_blacklist === true) return true;
+  return !("rules" in r) && !("default_fallback_A" in r);
+}
+
 export function validatePolicy(rawPolicy: unknown): FDIAPolicyValidationResult {
+  const legacyBlacklist = writesLegacyBlacklist(rawPolicy);
   const result = FDIAPolicySchema.safeParse(rawPolicy);
   if (!result.success) {
     const errors = result.error.errors.map((e) => {
@@ -275,6 +289,7 @@ export function validatePolicy(rawPolicy: unknown): FDIAPolicyValidationResult {
 
   const warnings: string[] = [];
   const policy = result.data;
+  if (legacyBlacklist) (policy as Record<string, unknown>).legacy_blacklist = true;
 
   if (policy.default_fallback_A === 1) {
     warnings.push("Notice: default_fallback_A is set to 1 (Permissive Mode). Strict Zero-Trust recommends 0.");
@@ -460,11 +475,12 @@ export class FDIAEngine {
     } else if (policyConfig && typeof policyConfig === "object") {
       const base = createDefaultPolicy();
       const hasCustomRules = Array.isArray((policyConfig as any).rules);
-      const merged = {
+      const merged: Record<string, unknown> = {
         ...base,
         rules: hasCustomRules ? (policyConfig as any).rules : [],
         ...policyConfig,
       };
+      if (writesLegacyBlacklist(policyConfig)) merged.legacy_blacklist = true;
 
       // Zod validation on startup
       const validation = validatePolicy(merged);
@@ -872,7 +888,25 @@ export class FDIAEngine {
       }
     }
 
-    // 5. Legacy policy mode (rules array is empty)
+    // 5. Shield B2b (Round 120, Delentia-OS research/BIDIRECTIONAL_SHIELD_CRITERIA_R120.md note B2b and amendments): a rule-based policy
+    // whose rule list is empty registers no action, so the owner's fallback decides (0 = zero trust), as in the Python runtime. Before, it
+    // returned A = 1 for every name not forbidden, so {"rules": []} or {"rules": [], "default_fallback_A": 0} given to Guard or to
+    // configure_policy allowed delete_repo. The documented blacklist schema (the owner wrote neither `rules` nor `default_fallback_A`,
+    // marked legacy_blacklist by validatePolicy) and legacy allowed_roles maps keep "allow what is not forbidden" below.
+    const legacyBlacklist = (this.policy as Record<string, unknown>).legacy_blacklist === true || Boolean(this.policy.allowed_roles);
+    if (!legacyBlacklist) {
+      const fallbackA = this.policy.default_fallback_A ?? 0;
+      return {
+        A: fallbackA,
+        reason: fallbackA === 0
+          ? "The policy has no rules, so no action is registered. Zero-trust fallback A = 0 enforced."
+          : "Action permitted under default fallback policy.",
+        ruleTriggered: "ZERO_TRUST_FALLBACK",
+        actionType: fallbackA === 0 ? "REQUIRE_HUMAN_SIGNATURE" : "ALLOW",
+      };
+    }
+
+    // 6. Legacy policy mode (rules array is empty, allowed_roles map present and the role's patterns matched above)
     return {
       A: 1,
       reason: "Action permitted under enterprise policy bounds.",
